@@ -1,7 +1,7 @@
 import type { editor } from 'monaco-editor'
 
 import { MonacoSetupSnippetsFeature } from '@features/dashboard/config-profiles/monaco-setup'
-import { Box, Button, Group, Paper, TextInput } from '@mantine/core'
+import { Box, Button, Code, Group, Paper, Stack, TextInput } from '@mantine/core'
 import { useForm, schemaResolver } from '@mantine/form'
 import { modals } from '@mantine/modals'
 import { useMonaco } from '@monaco-editor/react'
@@ -16,6 +16,14 @@ import { useCreateSnippet } from '@shared/api/hooks/snippets/snippets.mutation.h
 import { useModalEscapeGuard, usePseudoFullscreen } from '@shared/hooks'
 import { CodeEditor, editorClasses, EditorFooter, EditorStatusBar } from '@shared/ui/code-editor'
 import { fullscreenClasses, FullscreenToggleButton } from '@shared/ui/fullscreen-toggle-button'
+import {
+    type BrowserDraft,
+    createBrowserDraftHash,
+    getCreateSnippetDraftKey,
+    readBrowserDraft,
+    removeBrowserDraft,
+    writeBrowserDraft
+} from '@shared/utils/browser-draft-storage'
 import { forceMonacoRetokenize } from '@shared/utils/monaco/force-retokenize'
 
 import classes from './Snippets.module.css'
@@ -30,6 +38,13 @@ export const CreateSnippetModal = () => {
 
     useModalEscapeGuard(CREATE_SNIPPET_MODAL_ID, isFullscreen)
     const editorRef = useRef<editor.IStandaloneCodeEditor | null>(null)
+    const draftAutosaveTimeoutRef = useRef<null | ReturnType<typeof setTimeout>>(null)
+    const pendingDraftRef = useRef<BrowserDraft<{ name: string }> | null>(null)
+    const isDraftCheckedRef = useRef(false)
+    const skippedDraftValueRef = useRef<null | string>(null)
+    const draftKey = getCreateSnippetDraftKey()
+    const emptySnippetValue = JSON.stringify([], null, 2)
+    const snippetNameRef = useRef('')
 
     const createSnippetForm = useForm<CreateSnippetCommand.RequestBody>({
         name: 'create-snippet-form',
@@ -48,11 +63,120 @@ export const CreateSnippetModal = () => {
         MonacoSetupSnippetsFeature.setup(i18n.language)
     }, [i18n.language, monaco])
 
+    const clearDraftAutosaveTimeout = () => {
+        if (!draftAutosaveTimeoutRef.current) return
+
+        clearTimeout(draftAutosaveTimeoutRef.current)
+        draftAutosaveTimeoutRef.current = null
+    }
+
+    const saveDraftNow = (name: string, value: string) => {
+        clearDraftAutosaveTimeout()
+        pendingDraftRef.current = null
+        writeBrowserDraft<{ name: string }>(draftKey, {
+            baseHash: createBrowserDraftHash(emptySnippetValue),
+            meta: { name },
+            updatedAt: Date.now(),
+            value
+        })
+    }
+
+    const scheduleDraftSave = (name: string, value: string) => {
+        clearDraftAutosaveTimeout()
+        pendingDraftRef.current = {
+            baseHash: createBrowserDraftHash(emptySnippetValue),
+            meta: { name },
+            updatedAt: Date.now(),
+            value
+        }
+        draftAutosaveTimeoutRef.current = setTimeout(() => {
+            const pendingDraft = pendingDraftRef.current
+            pendingDraftRef.current = null
+            draftAutosaveTimeoutRef.current = null
+            if (pendingDraft) writeBrowserDraft<{ name: string }>(draftKey, pendingDraft)
+        }, 1000)
+    }
+
+    const clearDraft = () => {
+        clearDraftAutosaveTimeout()
+        pendingDraftRef.current = null
+        removeBrowserDraft(draftKey)
+    }
+
+    const validateSnippetValue = (value: string) => {
+        try {
+            JSON.parse(value || '[]')
+            createSnippetForm.clearErrors()
+        } catch {
+            createSnippetForm.setFieldError('snippet', t('common.message.invalid-json'))
+        }
+    }
+
+    const restoreDraftIfNeeded = () => {
+        if (isDraftCheckedRef.current || !editorRef.current) return
+        isDraftCheckedRef.current = true
+
+        const draft = readBrowserDraft<{ name: string }>(draftKey)
+        if (!draft) return
+
+        const draftName = draft.meta?.name ?? ''
+        if (!draftName && draft.value === emptySnippetValue) {
+            removeBrowserDraft(draftKey)
+            return
+        }
+
+        modals.openConfirmModal({
+            title: t('config-editor.widget.local-draft-found'),
+            children: (
+                <Stack gap="xs">
+                    <TextInput
+                        disabled
+                        label={t('snippets.drawer.widget.snippet-name')}
+                        value={draftName}
+                    />
+                    <Code block>{draft.value}</Code>
+                    <Code color="yellow">
+                        {t('config-editor.widget.local-draft-warning', {
+                            date: new Date(draft.updatedAt).toLocaleString()
+                        })}
+                    </Code>
+                </Stack>
+            ),
+            centered: true,
+            closeOnClickOutside: false,
+            closeOnEscape: false,
+            labels: {
+                confirm: t('config-editor.widget.restore-draft'),
+                cancel: t('config-editor.widget.discard-draft')
+            },
+            confirmProps: { color: 'teal' },
+            cancelProps: { color: 'red', variant: 'light' },
+            onConfirm: () => {
+                snippetNameRef.current = draftName
+                createSnippetForm.setFieldValue('name', draftName)
+                skippedDraftValueRef.current = draft.value
+                editorRef.current?.setValue(draft.value)
+                validateSnippetValue(draft.value)
+            },
+            onCancel: clearDraft
+        })
+    }
+
+    useEffect(() => {
+        return () => {
+            clearDraftAutosaveTimeout()
+            const pendingDraft = pendingDraftRef.current
+            pendingDraftRef.current = null
+            if (pendingDraft) writeBrowserDraft<{ name: string }>(draftKey, pendingDraft)
+        }
+    }, [])
+
     const { mutate: createSnippet, isPending: isCreating } = useCreateSnippet({
         mutationFns: {
             onSuccess: () => {
                 queryClient.refetchQueries({ queryKey: QueryKeys.snippets.getSnippets.queryKey })
 
+                clearDraft()
                 modals.close(CREATE_SNIPPET_MODAL_ID)
             }
         }
@@ -61,7 +185,10 @@ export const CreateSnippetModal = () => {
     const handleCreate = (values: CreateSnippetCommand.RequestBody) => {
         if (!editorRef.current) return
 
-        let currentValue = editorRef.current.getValue()
+        const currentTextValue = editorRef.current.getValue()
+        let currentValue = currentTextValue
+
+        saveDraftNow(values.name, currentTextValue)
 
         try {
             currentValue = JSON.parse(currentValue)
@@ -108,6 +235,15 @@ export const CreateSnippetModal = () => {
                         )}
                         required
                         {...createSnippetForm.getInputProps('name')}
+                        onChange={(event) => {
+                            const nextName = event.currentTarget.value
+                            snippetNameRef.current = nextName
+                            createSnippetForm.setFieldValue('name', nextName)
+                            scheduleDraftSave(
+                                nextName,
+                                editorRef.current?.getValue() ?? emptySnippetValue
+                            )
+                        }}
                     />
                 )}
 
@@ -142,21 +278,20 @@ export const CreateSnippetModal = () => {
                             className={classes.editor}
                             defaultLanguage="json"
                             onChange={(value) => {
-                                try {
-                                    JSON.parse(value || '[]')
-
-                                    createSnippetForm.clearErrors()
-                                } catch {
-                                    createSnippetForm.setFieldError(
-                                        'snippet',
-                                        t('common.message.invalid-json')
-                                    )
+                                const nextValue = value ?? ''
+                                if (skippedDraftValueRef.current === nextValue) {
+                                    skippedDraftValueRef.current = null
+                                } else {
+                                    skippedDraftValueRef.current = null
+                                    scheduleDraftSave(snippetNameRef.current, nextValue)
                                 }
+                                validateSnippetValue(nextValue)
                             }}
                             onMount={(editor) => {
                                 editorRef.current = editor
 
                                 forceMonacoRetokenize(editor)
+                                restoreDraftIfNeeded()
                             }}
                             options={{
                                 hover: { above: false }
@@ -186,6 +321,8 @@ export const CreateSnippetModal = () => {
                                 disabled={isCreating}
                                 onClick={() => {
                                     createSnippetForm.reset()
+                                    snippetNameRef.current = ''
+                                    clearDraft()
                                     modals.close(CREATE_SNIPPET_MODAL_ID)
                                 }}
                                 variant="subtle"

@@ -3,7 +3,7 @@ import type { editor } from 'monaco-editor'
 import { ConfigEditorActionsFeature } from '@features/dashboard/config-profiles/config-editor-actions'
 import { ConfigValidationFeature } from '@features/dashboard/config-profiles/config-validation'
 import { MonacoSetupFeature } from '@features/dashboard/config-profiles/monaco-setup'
-import { Box, Button, Code, Group, Loader, Paper } from '@mantine/core'
+import { Box, Button, Code, Group, Loader, Paper, Stack, Text } from '@mantine/core'
 import { modals } from '@mantine/modals'
 import { useMonaco } from '@monaco-editor/react'
 import clsx from 'clsx'
@@ -17,6 +17,14 @@ import { CodeEditor, editorClasses, EditorFooter, EditorStatusBar } from '@share
 import { FullscreenToggleButton, fullscreenClasses } from '@shared/ui/fullscreen-toggle-button'
 import { LoaderModalShared } from '@shared/ui/loader-modal'
 import { BaseOverlayHeader } from '@shared/ui/overlays/base-overlay-header'
+import {
+    type BrowserDraft,
+    createBrowserDraftHash,
+    getConfigProfileDraftKey,
+    readBrowserDraft,
+    removeBrowserDraft,
+    writeBrowserDraft
+} from '@shared/utils/browser-draft-storage'
 import { preventBackScroll } from '@shared/utils/misc'
 
 import styles from './ConfigEditor.module.css'
@@ -27,15 +35,19 @@ export function ConfigEditorWidget(props: IProps) {
     const monaco = useMonaco()
 
     const { configProfile, isWasmCrashed, isWasmRestarting, onRestartWasm, snippets } = props
+    const serverValue = JSON.stringify(configProfile.config, null, 2) || ''
+    const draftKey = getConfigProfileDraftKey(configProfile.uuid)
 
     const [result, setResult] = useState('')
     const [isConfigValid, setIsConfigValid] = useState(true)
     const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false)
-    const [originalValue, setOriginalValue] = useState<string>(
-        JSON.stringify(configProfile.config, null, 2) || ''
-    )
+    const [originalValue, setOriginalValue] = useState<string>(serverValue)
 
     const editorRef = useRef<editor.IStandaloneCodeEditor | null>(null)
+    const draftAutosaveTimeoutRef = useRef<null | ReturnType<typeof setTimeout>>(null)
+    const pendingDraftRef = useRef<BrowserDraft | null>(null)
+    const isDraftCheckedRef = useRef(false)
+    const skippedDraftValueRef = useRef<null | string>(null)
     const wasWasmRestarting = useRef(false)
 
     const { isFullscreen, toggle: toggleFullscreen } = usePseudoFullscreen()
@@ -70,6 +82,132 @@ export function ConfigEditorWidget(props: IProps) {
         const hasChanges = currentValue !== originalValue
         setHasUnsavedChanges(hasChanges)
     }
+
+    const clearDraftAutosaveTimeout = () => {
+        if (!draftAutosaveTimeoutRef.current) return
+
+        clearTimeout(draftAutosaveTimeoutRef.current)
+        draftAutosaveTimeoutRef.current = null
+    }
+
+    const saveDraftNow = (value: string) => {
+        clearDraftAutosaveTimeout()
+
+        const draft = {
+            baseHash: createBrowserDraftHash(originalValue),
+            updatedAt: Date.now(),
+            value
+        }
+
+        pendingDraftRef.current = null
+        writeBrowserDraft(draftKey, draft)
+    }
+
+    const scheduleDraftSave = (value: string) => {
+        clearDraftAutosaveTimeout()
+
+        pendingDraftRef.current = {
+            baseHash: createBrowserDraftHash(originalValue),
+            updatedAt: Date.now(),
+            value
+        }
+
+        draftAutosaveTimeoutRef.current = setTimeout(() => {
+            const pendingDraft = pendingDraftRef.current
+            pendingDraftRef.current = null
+            draftAutosaveTimeoutRef.current = null
+
+            if (pendingDraft) {
+                writeBrowserDraft(draftKey, pendingDraft)
+            }
+        }, 1000)
+    }
+
+    const clearDraft = () => {
+        clearDraftAutosaveTimeout()
+        pendingDraftRef.current = null
+        removeBrowserDraft(draftKey)
+    }
+
+    const skipDraftSaveForValue = (value: string) => {
+        skippedDraftValueRef.current = value
+    }
+
+    const validateConfig = () => {
+        if (isWasmCrashed || isWasmRestarting) return
+
+        ConfigValidationFeature.validate(editorRef, setResult, setIsConfigValid, snippetMap)
+    }
+
+    const restoreDraftIfNeeded = () => {
+        if (isDraftCheckedRef.current || !editorRef.current) return
+        isDraftCheckedRef.current = true
+
+        const draft = readBrowserDraft(draftKey)
+        if (!draft) return
+
+        if (draft.value === serverValue) {
+            removeBrowserDraft(draftKey)
+            return
+        }
+
+        const isServerChanged = draft.baseHash !== createBrowserDraftHash(serverValue)
+
+        modals.openConfirmModal({
+            title: t('config-editor.widget.local-draft-found'),
+            children: (
+                <Stack gap="xs">
+                    <Text c="dimmed" size="sm">
+                        {t('config-editor.widget.restore-draft-description')}
+                    </Text>
+                    {isServerChanged && (
+                        <Text c="orange" size="sm">
+                            {t('config-editor.widget.server-version-changed')}
+                        </Text>
+                    )}
+                    <Text c="dimmed" size="xs">
+                        {t('config-editor.widget.local-draft-warning', {
+                            date: new Date(draft.updatedAt).toLocaleString()
+                        })}
+                    </Text>
+                </Stack>
+            ),
+            centered: true,
+            closeOnClickOutside: false,
+            closeOnEscape: false,
+            labels: {
+                confirm: t('config-editor.widget.restore-draft'),
+                cancel: t('config-editor.widget.discard-draft')
+            },
+            confirmProps: {
+                color: 'teal'
+            },
+            cancelProps: {
+                color: 'red',
+                variant: 'light'
+            },
+            onConfirm: () => {
+                skipDraftSaveForValue(draft.value)
+                editorRef.current?.setValue(draft.value)
+                setHasUnsavedChanges(true)
+                validateConfig()
+            },
+            onCancel: clearDraft
+        })
+    }
+
+    useEffect(() => {
+        return () => {
+            clearDraftAutosaveTimeout()
+
+            const pendingDraft = pendingDraftRef.current
+            pendingDraftRef.current = null
+
+            if (pendingDraft) {
+                writeBrowserDraft(draftKey, pendingDraft)
+            }
+        }
+    }, [])
 
     useLayoutEffect(() => {
         document.body.addEventListener('wheel', preventBackScroll, {
@@ -174,29 +312,25 @@ export function ConfigEditorWidget(props: IProps) {
                     className={styles.monacoEditor}
                     defaultLanguage="json"
                     loading={<LoaderModalShared mih="100%" />}
-                    onChange={() => {
-                        if (!isWasmCrashed && !isWasmRestarting) {
-                            ConfigValidationFeature.validate(
-                                editorRef,
-                                setResult,
-                                setIsConfigValid,
-                                snippetMap
-                            )
+                    onChange={(value) => {
+                        const currentValue = value ?? editorRef.current?.getValue() ?? ''
+
+                        if (skippedDraftValueRef.current === currentValue) {
+                            skippedDraftValueRef.current = null
+                        } else {
+                            skippedDraftValueRef.current = null
+                            scheduleDraftSave(currentValue)
                         }
 
+                        validateConfig()
                         checkForChanges()
                     }}
                     onMount={(editor) => {
                         editorRef.current = editor
 
                         editor.getAction('editor.foldLevel7')?.run()
-
-                        ConfigValidationFeature.validate(
-                            editorRef,
-                            setResult,
-                            setIsConfigValid,
-                            snippetMap
-                        )
+                        validateConfig()
+                        restoreDraftIfNeeded()
                     }}
                     options={{
                         stickyScroll: { enabled: false }
@@ -216,15 +350,18 @@ export function ConfigEditorWidget(props: IProps) {
                     />
 
                     <ConfigEditorActionsFeature
+                        clearDraft={clearDraft}
                         configProfile={configProfile}
                         editorRef={editorRef}
                         hasUnsavedChanges={hasUnsavedChanges}
                         isConfigValid={isConfigValid}
                         originalValue={originalValue}
+                        saveDraftNow={saveDraftNow}
                         setHasUnsavedChanges={setHasUnsavedChanges}
                         setIsConfigValid={setIsConfigValid}
                         setOriginalValue={setOriginalValue}
                         setResult={setResult}
+                        skipDraftSaveForValue={skipDraftSaveForValue}
                     />
                 </EditorFooter>
             )}
